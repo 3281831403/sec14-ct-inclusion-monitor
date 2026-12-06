@@ -63,7 +63,7 @@ def leaf_hash(entry, index):
     """Hash one leaf with its position bound into the material."""
     text = _text(entry, MAX_ENTRY)
     index = _count(index, 0, MAX_TREE - 1)
-    return _digest("leaf|" + text)
+    return _digest("leaf|" + str(index) + "|" + text)
 
 
 def node_hash(left, right):
@@ -82,6 +82,9 @@ def merkle_root(entries):
         level = []
         for index in range(0, len(layer) - 1, 2):
             level.append(node_hash(layer[index], layer[index + 1]))
+        if len(layer) % 2:
+            # The lone trailing node has no partner: promote it unchanged.
+            level.append(layer[-1])
         layer = level
     return layer[0]
 
@@ -110,6 +113,24 @@ def prove(entries, index):
     return path
 
 
+def _path_length(index, size):
+    """Number of sibling hashes on the promote-odd path of ``index``.
+
+    Every level pairs adjacent nodes (0,1), (2,3), ...; a lone trailing
+    node in an odd-sized layer is promoted without a sibling.  The count is
+    therefore a strict function of the leaf position and the tree size.
+    """
+    count = 0
+    position = index
+    layer = size
+    while layer > 1:
+        if position % 2 == 1 or position + 1 < layer:
+            count += 1
+        position //= 2
+        layer = (layer + 1) // 2
+    return count
+
+
 def fold_path(entry, index, tree_size, path):
     """Recompute a root by folding one leaf with its sibling path."""
     text = _text(entry, MAX_ENTRY)
@@ -119,30 +140,37 @@ def fold_path(entry, index, tree_size, path):
         raise ValueError(ERROR)
     if not isinstance(path, list) or len(path) > MAX_TREE:
         raise ValueError(ERROR)
+    expected = _path_length(index, size)
+    if len(path) != expected:
+        raise ValueError(ERROR)
     current = leaf_hash(text, index)
     position = index
     cursor = 0
     while size > 1:
         if position % 2 == 1:
-            if cursor >= len(path):
-                raise ValueError(ERROR)
-            sibling = _hex(path[cursor])
-            cursor += 1
-            current = node_hash(current, sibling)
-        elif position + 1 < size:
+            # Current node is the right child: sibling goes on the left.
             if cursor >= len(path):
                 raise ValueError(ERROR)
             sibling = _hex(path[cursor])
             cursor += 1
             current = node_hash(sibling, current)
+        elif position + 1 < size:
+            # Current node is the left child: sibling goes on the right.
+            if cursor >= len(path):
+                raise ValueError(ERROR)
+            sibling = _hex(path[cursor])
+            cursor += 1
+            current = node_hash(current, sibling)
         position //= 2
         size = (size + 1) // 2
+    if cursor != len(path):
+        raise ValueError(ERROR)
     return current
 
 
 def sth_signature(tree_size, root_hash, timestamp):
     """Derive the stand-in log signature over the tree head."""
-    material = "|".join(("sth", str(tree_size), root_hash))
+    material = "|".join(("sth", str(tree_size), root_hash, str(timestamp)))
     return _digest(material)
 
 
@@ -152,9 +180,9 @@ def parse_sth(document):
         raise ValueError(ERROR)
     if set(document) != {"tree_size", "root_hash", "timestamp", "signature"}:
         raise ValueError(ERROR)
-    tree_size = _count(document["tree_size"], 0, MAX_TREE)
+    tree_size = _count(document["tree_size"], MIN_TREE, MAX_TREE)
     root_hash = _hex(document["root_hash"])
-    timestamp = _count(document["timestamp"], 0, MAX_TIMESTAMP)
+    timestamp = _count(document["timestamp"], 0, MAX_TIMESTAMP - 1)
     signature = _hex(document["signature"])
     if signature != sth_signature(tree_size, root_hash, timestamp):
         raise ValueError(ERROR)
@@ -191,7 +219,9 @@ def run_monitor(report, snapshot=None, policy=DEFAULT_POLICY):
         return _reject("sth", "tree_head")
     batch = report["batch"]
     try:
-        if not isinstance(batch, list) or not MIN_TREE <= len(batch) <= MAX_TREE:
+        if not isinstance(batch, list):
+            raise ValueError(ERROR)
+        if len(batch) != head["tree_size"]:
             raise ValueError(ERROR)
         for entry in batch:
             _text(entry, MAX_ENTRY)
@@ -224,12 +254,17 @@ def run_monitor(report, snapshot=None, policy=DEFAULT_POLICY):
             raise ValueError(ERROR)
     except (ValueError, TypeError):
         return _reject("root", "root_mismatch")
+    current_snapshot = {
+        "tree_size": head["tree_size"],
+        "root_hash": head["root_hash"],
+        "timestamp": head["timestamp"],
+    }
     if snapshot is None:
-        updated = {
-            "tree_size": head["tree_size"],
-            "root_hash": head["root_hash"],
-            "timestamp": head["timestamp"],
-        }
+        # No prior snapshot: strict policy refuses the first meeting; the
+        # relaxed policy accepts and records this tree head as the snapshot.
+        if policy == DEFAULT_POLICY:
+            return _reject("monitor", "first_seen")
+        updated = dict(current_snapshot)
     else:
         try:
             if not isinstance(snapshot, dict) or set(snapshot) != {
@@ -241,17 +276,17 @@ def run_monitor(report, snapshot=None, policy=DEFAULT_POLICY):
             old_size = _count(snapshot["tree_size"], MIN_TREE, MAX_TREE)
             old_root = _hex(snapshot["root_hash"])
             old_time = _count(snapshot["timestamp"], 0, MAX_TIMESTAMP - 1)
+            # Size and timestamp must be monotonic non-decreasing.
             if old_size > head["tree_size"]:
                 raise ValueError(ERROR)
             if old_time > head["timestamp"]:
                 raise ValueError(ERROR)
+            # The old root must be the root of the new batch's prefix.
+            if merkle_root(batch[:old_size]) != old_root:
+                raise ValueError(ERROR)
         except (ValueError, TypeError):
             return _reject("monitor", "append_only")
-        updated = {
-            "tree_size": head["tree_size"],
-            "root_hash": head["root_hash"],
-            "timestamp": head["timestamp"],
-        }
+        updated = dict(current_snapshot)
     return {
         "state": "consistent",
         "stage": "monitor",
